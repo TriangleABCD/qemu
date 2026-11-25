@@ -1744,12 +1744,25 @@ static void virt_machine_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(iommu_sys), &error_fatal);
     }
 
-    /* AT Field ORAM unit: TSM 通过这段 MMIO 配置 ORAM（M0：只有只读身份寄存器） */
+    /*
+     * AT Field ORAM unit：配置页在低地址 MMIO；受保护窗口叠加在 RAM 的最高一段
+     * （优先级 1，盖住底层 RAM）。TSM 通过 G-stage 把 TVM 的页指到窗口里。
+     */
     {
         DeviceState *oram = qdev_new(TYPE_ATFIELD_ORAM);
+        hwaddr oram_win;
 
+        if (machine->ram_size <= ATFIELD_ORAM_WIN_SIZE) {
+            error_report("RAM too small for the AT Field ORAM window");
+            exit(1);
+        }
+        oram_win = s->memmap[VIRT_DRAM].base + machine->ram_size
+                   - ATFIELD_ORAM_WIN_SIZE;
+        object_property_set_uint(OBJECT(oram), "win-base", oram_win,
+                                 &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(oram), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(oram), 0, s->memmap[VIRT_ORAM].base);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(oram), 1, oram_win, 1);
     }
 
     s->machine_done.notify = virt_machine_done;

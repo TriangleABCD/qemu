@@ -6,18 +6,21 @@
  * hardware component that can hide physical access patterns.  It is
  * deliberately minimal — only the registers the TSM actually needs are
  * implemented.  See docs/oram-interface-design.md.
+ *
+ * 本头文件故意不声明任何类型，只放名字与常量：类型（AtfieldOramState）
+ * 只在本设备自己的 .c 里需要，virt.c 只用得到 TYPE 宏。
  */
+
 #ifndef HW_MISC_ATFIELD_ORAM_H
 #define HW_MISC_ATFIELD_ORAM_H
 
-#include "hw/sysbus.h"
-#include "qom/object.h"
-
-#define TYPE_ATFIELD_ORAM "atfield-oram"
-OBJECT_DECLARE_SIMPLE_TYPE(AtfieldOramState, ATFIELD_ORAM)
+#define TYPE_ATFIELD_ORAM   "atfield-oram"
 
 /* 配置寄存器占一页 */
 #define ATFIELD_ORAM_CFG_SIZE   0x1000
+
+/* 受保护窗口的大小（当前也等于后备存储的大小，1:1 直通） */
+#define ATFIELD_ORAM_WIN_SIZE   0x2000000ULL  /* 32 MiB */
 
 /* 寄存器偏移（32 位），分组见 docs/oram-interface-design.md §三 */
 #define AFO_MAGIC       0x000   /* RO：设备身份 */
@@ -30,12 +33,5 @@ OBJECT_DECLARE_SIMPLE_TYPE(AtfieldOramState, ATFIELD_ORAM)
 
 #define AFO_MAGIC_VALUE     0x4f52414d  /* "ORAM" */
 #define AFO_VERSION_VALUE   1
-
-struct AtfieldOramState {
-    /*< private >*/
-    SysBusDevice parent_obj;
-    /*< public >*/
-    MemoryRegion cfg;
-};
 
 #endif
