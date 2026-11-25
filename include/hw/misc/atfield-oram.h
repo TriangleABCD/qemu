@@ -30,8 +30,15 @@
 #define AFO_WIN_SIZE    0x018   /* RO：窗口大小 */
 #define AFO_MAX_BLOCK   0x020   /* RO：最大块大小 */
 #define AFO_STATE       0x028   /* RO：状态机编号（0 = IDLE） */
-#define AFO_BLOCK_SIZE  0x108   /* RO（暂）：当前块大小 */
-#define AFO_MODE        0x110   /* RO（暂）：0 直通 / 1 静态置换 */
+/* 激活区（当前由 -global 设定，TSM 驱动未接，先只读） */
+#define AFO_BLOCK_SIZE  0x100   /* RO（暂）：当前块大小 */
+#define AFO_MODE        0x118   /* RO（暂）：1 静态置换 / 2 epoch 置换 */
+#define AFO_EPOCH_LEN   0x120   /* RO（暂）：epoch 长度（逻辑访问次数，0 = 不轮换） */
+#define AFO_SEED        0x128   /* RO（暂）：置换种子 */
+/* 计量（RO，读不影响行为） */
+#define AFO_STAT_ACCESS 0x300   /* 逻辑访问次数 */
+#define AFO_STAT_STORE  0x308   /* 落到后备存储的访问次数 */
+#define AFO_STAT_EPOCH  0x318   /* 已发生的轮换次数 */
 
 #define AFO_MAGIC_VALUE     0x4f52414d  /* "ORAM" */
 #define AFO_VERSION_VALUE   1

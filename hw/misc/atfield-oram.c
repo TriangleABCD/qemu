@@ -33,8 +33,14 @@ struct AtfieldOramState {
     MemoryRegion store;         /* 真实数据；不映射进客户机地址空间 */
     uint64_t win_base;          /* 仅用于回报 WIN_BASE 寄存器 */
     uint32_t block_size;        /* 块大小，2 的幂（默认 64） */
+    uint32_t epoch_len;         /* 每多少次逻辑访问重排一次，0 = 不轮换 */
+    uint64_t seed;              /* 置换种子 */
+    uint64_t perm_key;          /* 当前 epoch 的乘子（奇数） */
+    uint64_t epoch;             /* 当前 epoch 序号 */
+    uint64_t nacc;              /* 逻辑访问计数 */
+    uint64_t nstore;            /* 后备存储访问计数 */
     FILE *trace;                /* ATFIELD_ORAM_TRACE 指定的轨迹文件，可为 NULL */
-    uint64_t seq;               /* 访问序号，写轨迹用 */
+    uint64_t seq;               /* 轨迹序号 */
 };
 
 static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
@@ -63,7 +69,19 @@ static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
     case AFO_BLOCK_SIZE:
         return s->block_size;
     case AFO_MODE:
-        return 1;               /* 1 = 静态置换 */
+        return s->epoch_len ? 2 : 1;    /* 1 = 静态置换，2 = epoch 置换 */
+    case AFO_EPOCH_LEN:
+        return s->epoch_len;
+    case AFO_SEED:
+        return (uint32_t)s->seed;
+    case AFO_SEED + 4:
+        return (uint32_t)(s->seed >> 32);
+    case AFO_STAT_ACCESS:
+        return (uint32_t)s->nacc;
+    case AFO_STAT_STORE:
+        return (uint32_t)s->nstore;
+    case AFO_STAT_EPOCH:
+        return (uint32_t)s->epoch;
     default:
         return 0;
     }
@@ -96,14 +114,34 @@ static const MemoryRegionOps afo_ops = {
 };
 
 /*
- * 块号 -> 槽位：当前是静态置换（固定的奇乘子 mod 2^k，是双射）。
- * 后续步骤替换为 epoch 重排 / Path ORAM。
+ * 块号 -> 槽位：slot = (block * perm_key) mod 2^k。
+ * perm_key 是奇数 => 模 2^k 下的双射（一个置换）；epoch 轮换就换 perm_key。
  */
 static inline uint64_t afo_slot(AtfieldOramState *s, uint64_t block)
 {
     uint64_t nblocks = ATFIELD_ORAM_WIN_SIZE / s->block_size;
 
-    return (block * 0x9E3779B97F4A7C15ULL) & (nblocks - 1);
+    return (block * s->perm_key) & (nblocks - 1);
+}
+
+/* 由 (seed, epoch) 派生一个奇数乘子；同参数必得同结果，实验可复现 */
+static uint64_t afo_epoch_key(uint64_t seed, uint64_t epoch)
+{
+    uint64_t x = seed * 0x9E3779B97F4A7C15ULL
+               + epoch * 0xD1B54A32D192ED03ULL + 1;
+
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x | 1;
+}
+
+static void afo_rotate(AtfieldOramState *s)
+{
+    s->epoch++;
+    s->perm_key = afo_epoch_key(s->seed, s->epoch);
 }
 
 static void afo_win_trace(AtfieldOramState *s, uint64_t block, uint64_t slot,
@@ -112,13 +150,15 @@ static void afo_win_trace(AtfieldOramState *s, uint64_t block, uint64_t slot,
     if (!s->trace) {
         return;
     }
-    fprintf(s->trace, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %u %c\n",
-            s->seq++, block, slot, len, is_write ? 'w' : 'r');
+    fprintf(s->trace,
+            "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %c\n",
+            s->seq++, s->epoch, block, slot, len, is_write ? 'w' : 'r');
 }
 
 /*
  * 一次（可能跨块的）窗口访存：按块拆开，每块各自置换。
  * 跨块只能发生在块尾，所以最多拆成两段。
+ * 轮换在本次访问开始前完成，所以同一次访问的两段不会跨 epoch。
  */
 static void afo_win_access(AtfieldOramState *s, hwaddr addr, unsigned size,
                            uint8_t *buf, bool is_write)
@@ -128,6 +168,11 @@ static void afo_win_access(AtfieldOramState *s, hwaddr addr, unsigned size,
 
     g_assert(addr + size <= ATFIELD_ORAM_WIN_SIZE);
 
+    if (s->epoch_len && s->nacc && s->nacc % s->epoch_len == 0) {
+        afo_rotate(s);
+    }
+    s->nacc++;
+
     while (done < size) {
         uint64_t block = (addr + done) / s->block_size;
         unsigned off = (addr + done) % s->block_size;
@@ -136,6 +181,7 @@ static void afo_win_access(AtfieldOramState *s, hwaddr addr, unsigned size,
         hwaddr soff = slot * s->block_size + off;
 
         afo_win_trace(s, block, slot, len, is_write);
+        s->nstore++;
         if (is_write) {
             memcpy(base + soff, buf + done, len);
         } else {
@@ -184,6 +230,7 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
                    "that divides the window size");
         return;
     }
+    s->perm_key = afo_epoch_key(s->seed, 0);
 
     if (trace_path) {
         s->trace = fopen(trace_path, "w");
@@ -209,6 +256,8 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
 static const Property atfield_oram_props[] = {
     DEFINE_PROP_UINT64("win-base", AtfieldOramState, win_base, 0),
     DEFINE_PROP_UINT32("block-size", AtfieldOramState, block_size, 64),
+    DEFINE_PROP_UINT32("epoch-length", AtfieldOramState, epoch_len, 0),
+    DEFINE_PROP_UINT64("seed", AtfieldOramState, seed, 1),
 };
 
 static void atfield_oram_class_init(ObjectClass *klass, const void *data)
