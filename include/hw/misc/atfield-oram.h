@@ -30,6 +30,8 @@
 #define AFO_WIN_SIZE    0x018   /* RO：窗口大小 */
 #define AFO_MAX_BLOCK   0x020   /* RO：最大块大小 */
 #define AFO_STATE       0x028   /* RO：状态机编号（0 = IDLE） */
+#define AFO_BLOCK_SIZE  0x108   /* RO（暂）：当前块大小 */
+#define AFO_MODE        0x110   /* RO（暂）：0 直通 / 1 静态置换 */
 
 #define AFO_MAGIC_VALUE     0x4f52414d  /* "ORAM" */
 #define AFO_VERSION_VALUE   1
