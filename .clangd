@@ -1,0 +1,17 @@
+CompilationDatabase: build
+
+# QEMU 的头文件不是自包含的：按约定必须先包含 qemu/osdep.h，
+# 由包含它的 .c 负责。单独打开某个头文件时 clangd 会报一串
+# "unknown type name 'uintptr_t' / 'Object'" 之类的假错。
+# 这里在解析头文件时补上这个前置包含与基础包含路径。
+If:
+  PathMatch: '.*\.h'
+CompileFlags:
+  Add:
+    - '-include'
+    - 'qemu/osdep.h'
+    - '-I.'
+    - '-Ibuild'
+    - '-I/usr/include/glib-2.0'
+    - '-I/usr/lib/glib-2.0/include'
+    - '-I/usr/include/sysprof-6'
