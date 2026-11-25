@@ -59,6 +59,7 @@ config RISCV_VIRT
     select RISCV_ACLINT
     select RISCV_APLIC
     select RISCV_IOMMU
+    select ATFIELD_ORAM
     select RISCV_IMSIC
     select SIFIVE_PLIC
     select SIFIVE_TEST

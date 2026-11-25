@@ -43,6 +43,7 @@
 #include "hw/intc/riscv_aplic.h"
 #include "hw/intc/sifive_plic.h"
 #include "hw/misc/sifive_test.h"
+#include "hw/misc/atfield-oram.h"
 #include "hw/platform-bus.h"
 #include "chardev/char.h"
 #include "system/device_tree.h"
@@ -88,6 +89,7 @@ static const MemMapEntry virt_memmap[] = {
     [VIRT_ACLINT_SSWI] =  {  0x2F00000,        0x4000 },
     [VIRT_PCIE_PIO] =     {  0x3000000,       0x10000 },
     [VIRT_IOMMU_SYS] =    {  0x3010000,        0x1000 },
+    [VIRT_ORAM] =         {  0x3020000,        0x1000 },
     [VIRT_PLATFORM_BUS] = {  0x4000000,     0x2000000 },
     [VIRT_PLIC] =         {  0xc000000, VIRT_PLIC_SIZE(VIRT_CPUS_MAX * 2) },
     [VIRT_APLIC_M] =      {  0xc000000, APLIC_SIZE(VIRT_CPUS_MAX) },
@@ -1740,6 +1742,14 @@ static void virt_machine_init(MachineState *machine)
                                  &error_fatal);
 
         sysbus_realize_and_unref(SYS_BUS_DEVICE(iommu_sys), &error_fatal);
+    }
+
+    /* AT Field ORAM unit: TSM 通过这段 MMIO 配置 ORAM（M0：只有只读身份寄存器） */
+    {
+        DeviceState *oram = qdev_new(TYPE_ATFIELD_ORAM);
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(oram), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(oram), 0, s->memmap[VIRT_ORAM].base);
     }
 
     s->machine_done.notify = virt_machine_done;
