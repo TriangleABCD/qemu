@@ -1745,19 +1745,27 @@ static void virt_machine_init(MachineState *machine)
     }
 
     /*
-     * AT Field ORAM unit：配置页在低地址 MMIO；受保护窗口叠加在 RAM 的最高一段
+     * AT Field ORAM unit：配置页在低地址 MMIO；受保护窗口叠加在 RAM 上
      * （优先级 1，盖住底层 RAM）。TSM 通过 G-stage 把 TVM 的页指到窗口里。
+     *
+     * 窗口位置必须避开 RAM 末尾：QEMU 把 DTB 放在那里
+     * （hw/riscv/boot.c: ALIGN_DOWN(dram_end - fdtsize, 2 MiB)），
+     * 窗口盖上去会让固件读不到设备树。这里放在 RAM 后半段的开头，
+     * 即 AT Field 的 TSM 数据区（64 MiB）之后、TVM 页池的起点：
+     *   conf_start = dram_base + ram_size / 2
+     *   window     = conf_start + 64 MiB
      */
     {
         DeviceState *oram = qdev_new(TYPE_ATFIELD_ORAM);
         hwaddr oram_win;
+        hwaddr ram_end = s->memmap[VIRT_DRAM].base + machine->ram_size;
 
-        if (machine->ram_size <= ATFIELD_ORAM_WIN_SIZE) {
+        oram_win = s->memmap[VIRT_DRAM].base + machine->ram_size / 2
+                   + 0x4000000;
+        if (oram_win + ATFIELD_ORAM_WIN_SIZE > ram_end) {
             error_report("RAM too small for the AT Field ORAM window");
             exit(1);
         }
-        oram_win = s->memmap[VIRT_DRAM].base + machine->ram_size
-                   - ATFIELD_ORAM_WIN_SIZE;
         object_property_set_uint(OBJECT(oram), "win-base", oram_win,
                                  &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(oram), &error_fatal);
