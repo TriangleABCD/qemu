@@ -2,8 +2,14 @@
 /*
  * AT Field ORAM unit.
  *
- * 当前实现：配置页（只读身份/几何寄存器）+ 受保护窗口（按块做静态置换）
- * + 私有的后备存储（不映射进客户机地址空间）。
+ * 当前实现：配置页 + 受保护窗口（三种混淆模式）+ 私有的后备存储
+ * （不映射进客户机地址空间）。配置由 M 态通过寄存器驱动：
+ *
+ *   IDLE --ARM(魔数)--> CONFIGURED --ENABLE=1--> ACTIVE
+ *                        ^                          |
+ *                        +-------- ENABLE=0 --------+
+ *
+ * IDLE/CONFIGURED 下窗口不服务访问；非法转换或非法参数一律停机（不静默忽略）。
  * 设 ATFIELD_ORAM_TRACE=<file> 可导出每次后备存储访问的轨迹。
  *
  * 寄存器语义见 docs/oram-interface-design.md，Path ORAM 的参数见
@@ -15,6 +21,7 @@
 #include "qemu/osdep.h" /* IWYU pragma: keep */
 #include "hw/misc/atfield-oram.h"
 #include "hw/qdev-properties.h"
+#include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "qapi/error.h"
 #include "qemu/log.h"
@@ -23,6 +30,13 @@
 #include "qom/object.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(AtfieldOramState, ATFIELD_ORAM)
+
+/* 控制状态机，见接口文档 §四 */
+enum {
+    AFO_IDLE = 0,           /* 复位后：窗口不服务 */
+    AFO_CONFIGURED = 1,     /* ARM 之后：可改参数，窗口仍不服务 */
+    AFO_ACTIVE = 2,         /* ENABLE=1 之后：窗口开始服务 */
+};
 
 struct AtfieldOramState {
     /*< private >*/
@@ -44,6 +58,10 @@ struct AtfieldOramState {
     FILE *trace;                /* ATFIELD_ORAM_TRACE 指定的轨迹文件，可为 NULL */
     uint64_t seq;               /* 轨迹序号 */
     uint32_t cpu_size;          /* 当前逻辑访问的 CPU 访问大小（写轨迹用） */
+    uint32_t state;             /* AFO_IDLE / AFO_CONFIGURED / AFO_ACTIVE */
+    uint32_t quiesce;           /* 已请求静默 */
+    uint32_t zero_on_enable;    /* 激活时是否清零 store */
+    bool auto_enable;           /* 启动即 ARM+ENABLE（bring-up 用） */
 
     /* Path ORAM 状态（mode == 3 时才分配） */
     uint32_t nblocks;           /* 逻辑块数 N（2 的幂） */
@@ -57,6 +75,10 @@ struct AtfieldOramState {
     uint64_t rng;               /* PRNG 状态 */
 };
 
+/* 下面的写处理器用到这些；定义在后面的小节里 */
+static uint64_t afo_epoch_key(uint64_t seed, uint64_t epoch);
+static void afo_path_reset(AtfieldOramState *s);
+
 static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
 {
     AtfieldOramState *s = opaque;
@@ -67,7 +89,7 @@ static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
     case AFO_VERSION:
         return AFO_VERSION_VALUE;
     case AFO_CAPS:
-        return 0;               /* 尚无任何可用模式 */
+        return 0x7;             /* 支持 mode 1/2/3 */
     case AFO_WIN_BASE:
         return (uint32_t)s->win_base;
     case AFO_WIN_BASE + 4:
@@ -79,7 +101,17 @@ static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
     case AFO_MAX_BLOCK:
         return 4096;
     case AFO_STATE:
-        return 0;               /* IDLE */
+        return s->state;
+    case AFO_ENABLE:
+        return s->state == AFO_ACTIVE;
+    case AFO_QUIESCE:
+    case AFO_QUIESCED:
+        return s->quiesce;
+    case AFO_ZERO:
+        return s->zero_on_enable;
+    case AFO_ARM:
+    case AFO_RESET:
+        return 0;               /* 只写 */
     case AFO_BLOCK_SIZE:
         return s->block_size;
     case AFO_MODE:
@@ -101,16 +133,123 @@ static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
     }
 }
 
+static G_NORETURN void afo_illegal(AtfieldOramState *s, const char *what,
+                                 uint64_t val)
+{
+    hw_error("atfield-oram: %s (state=%u, value=0x%" PRIx64 ")",
+             what, s->state, val);
+}
+
+/* 激活：按当前 mode 重建布局。EMPTY 语义——数据全零。 */
+static void afo_activate(AtfieldOramState *s)
+{
+    uint8_t *base = memory_region_get_ram_ptr(&s->store);
+
+    if (s->mode == 3) {
+        /* Path ORAM 总是重建：叶子 i 放块 i，数据清零 */
+        afo_path_reset(s);
+        return;
+    }
+    if (s->zero_on_enable) {
+        memset(base, 0, ATFIELD_ORAM_WIN_SIZE);
+    }
+    s->epoch = 0;
+    s->perm_key = afo_epoch_key(s->seed, 0);
+}
+
 static void afo_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
-    /*
-     * M0 还没有可写寄存器。先记录并忽略；后续步骤按接口文档 P3/D4
-     * 改为「非法即断言停机」。
-     */
-    qemu_log_mask(LOG_UNIMP,
-                  "atfield-oram: write to 0x%" HWADDR_PRIx
-                  " = 0x%" PRIx64 " (no writable register yet)\n",
-                  addr, val);
+    AtfieldOramState *s = opaque;
+
+    switch (addr) {
+    case AFO_ARM:
+        if (val != AFO_ARM_MAGIC) {
+            afo_illegal(s, "ARM with wrong magic", val);
+        }
+        if (s->state != AFO_IDLE) {
+            afo_illegal(s, "ARM outside IDLE", val);
+        }
+        s->state = AFO_CONFIGURED;
+        return;
+
+    case AFO_ENABLE:
+        if (val == 1) {
+            if (s->state != AFO_CONFIGURED) {
+                afo_illegal(s, "ENABLE=1 outside CONFIGURED", val);
+            }
+            afo_activate(s);
+            s->state = AFO_ACTIVE;
+        } else if (val == 0) {
+            if (s->state != AFO_ACTIVE) {
+                afo_illegal(s, "ENABLE=0 outside ACTIVE", val);
+            }
+            s->state = AFO_CONFIGURED;
+            s->quiesce = 0;
+        } else {
+            afo_illegal(s, "ENABLE takes 0 or 1", val);
+        }
+        return;
+
+    case AFO_MODE:
+        if (s->state != AFO_CONFIGURED) {
+            afo_illegal(s, "MODE outside CONFIGURED", val);
+        }
+        if (val < 1 || val > 3) {
+            afo_illegal(s, "MODE out of range", val);
+        }
+        s->mode = val;
+        return;
+
+    case AFO_EPOCH_LEN:
+        if (s->state != AFO_CONFIGURED) {
+            afo_illegal(s, "EPOCH_LEN outside CONFIGURED", val);
+        }
+        s->epoch_len = val;
+        return;
+
+    case AFO_SEED:
+        if (s->state != AFO_CONFIGURED) {
+            afo_illegal(s, "SEED outside CONFIGURED", val);
+        }
+        s->seed = (s->seed & 0xffffffff00000000ULL) | (uint32_t)val;
+        return;
+
+    case AFO_SEED + 4:
+        if (s->state != AFO_CONFIGURED) {
+            afo_illegal(s, "SEED outside CONFIGURED", val);
+        }
+        s->seed = (s->seed & 0xffffffffULL) | (val << 32);
+        return;
+
+    case AFO_ZERO:
+        if (s->state != AFO_CONFIGURED) {
+            afo_illegal(s, "ZERO outside CONFIGURED", val);
+        }
+        s->zero_on_enable = val ? 1 : 0;
+        return;
+
+    case AFO_QUIESCE:
+        if (s->state != AFO_ACTIVE) {
+            afo_illegal(s, "QUIESCE outside ACTIVE", val);
+        }
+        s->quiesce = val ? 1 : 0;
+        return;
+
+    case AFO_RESET:
+        if (s->state == AFO_ACTIVE) {
+            afo_illegal(s, "RESET while ACTIVE", val);
+        }
+        s->state = AFO_IDLE;
+        s->quiesce = 0;
+        s->nacc = 0;
+        s->nstore = 0;
+        s->epoch = 0;
+        s->seq = 0;
+        return;
+
+    default:
+        afo_illegal(s, "write to a read-only or unknown register", val);
+    }
 }
 
 static const MemoryRegionOps afo_ops = {
@@ -346,11 +485,9 @@ static void afo_path_access(AtfieldOramState *s, uint32_t blk, unsigned off,
     }
 }
 
-static int afo_path_init(AtfieldOramState *s, Error **errp)
+/* 一次性分配 Path ORAM 的元数据（mode 可在运行期切换，所以总是分配） */
+static int afo_path_alloc(AtfieldOramState *s, Error **errp)
 {
-    uint8_t *base = memory_region_get_ram_ptr(&s->store);
-    uint32_t i;
-
     s->nblocks = ATFIELD_ORAM_WIN_SIZE / s->block_size;
     if (!is_power_of_2(s->nblocks)) {
         error_setg(errp, "atfield-oram: Path ORAM needs a power-of-two "
@@ -363,9 +500,18 @@ static int afo_path_init(AtfieldOramState *s, Error **errp)
     s->stash = g_malloc0((size_t)AFO_STASH_MAX * s->block_size);
     s->stash_blk = g_new0(uint32_t, AFO_STASH_MAX);
     s->stash_leaf = g_new0(uint32_t, AFO_STASH_MAX);
-    s->rng = s->seed;
+    return 0;
+}
 
-    /* EMPTY 语义：数据全零，块 i 放到叶子 i 的第一个槽位（每片叶子恰好一块） */
+/* （重新）建立 Path ORAM 的初始布局：EMPTY 语义，块 i 放在叶子 i，数据全零 */
+static void afo_path_reset(AtfieldOramState *s)
+{
+    uint8_t *base = memory_region_get_ram_ptr(&s->store);
+    uint32_t i;
+
+    memset(s->meta, 0, (size_t)2 * s->nblocks * s->z * sizeof(uint64_t));
+    s->stash_n = 0;
+    s->rng = s->seed;
     for (i = 0; i < s->nblocks; i++) {
         uint32_t slot = ((s->nblocks + i) - 1) * s->z;
 
@@ -373,7 +519,6 @@ static int afo_path_init(AtfieldOramState *s, Error **errp)
         s->meta[slot] = ((uint64_t)(i + 1) << 32) | (i + 1);
         memset(base + (uint64_t)slot * s->block_size, 0, s->block_size);
     }
-    return 0;
 }
 
 /*
@@ -387,6 +532,13 @@ static void afo_win_access(AtfieldOramState *s, hwaddr addr, unsigned size,
     unsigned done = 0;
 
     g_assert(addr + size <= ATFIELD_ORAM_WIN_SIZE);
+
+    if (s->state != AFO_ACTIVE) {
+        hw_error("atfield-oram: window access while state=%u", s->state);
+    }
+    if (s->quiesce) {
+        hw_error("atfield-oram: window access while quiesced");
+    }
 
     if (s->mode != 3 && s->epoch_len && s->nacc &&
         s->nacc % s->epoch_len == 0) {
@@ -484,20 +636,25 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->cfg);
 
     /*
-     * Path ORAM 的存储是二叉树（≈2N 个节点 × Z 块），比窗口大；
-     * 静态/epoch 模式下存储与窗口 1:1。
+     * 存储按最大需求（Path ORAM 的二叉树：≈2N 个节点 × Z 块）分配，
+     * 这样 mode 可以在运行期切换；静态/epoch 只用到前面一段。
      */
-    if (s->mode == 3) {
-        store_size = (uint64_t)2 * (ATFIELD_ORAM_WIN_SIZE / s->block_size) *
-                     s->z * s->block_size;
-    } else {
-        store_size = ATFIELD_ORAM_WIN_SIZE;
-    }
+    store_size = (uint64_t)2 * (ATFIELD_ORAM_WIN_SIZE / s->block_size) *
+                 s->z * s->block_size;
     memory_region_init_ram(&s->store, OBJECT(dev), "atfield-oram-store",
                            store_size, &error_fatal);
 
-    if (s->mode == 3 && afo_path_init(s, errp) < 0) {
+    if (afo_path_alloc(s, errp) < 0) {
         return;
+    }
+
+    s->state = AFO_IDLE;
+    s->zero_on_enable = 1;
+    if (s->auto_enable) {
+        /* bring-up 快捷方式：不等 TSM，直接把设备配起来（实验脚本依赖它） */
+        s->state = AFO_CONFIGURED;
+        afo_activate(s);
+        s->state = AFO_ACTIVE;
     }
 
     memory_region_init_io(&s->window, OBJECT(dev), &afo_win_ops, s,
@@ -512,6 +669,7 @@ static const Property atfield_oram_props[] = {
     DEFINE_PROP_UINT32("z", AtfieldOramState, z, 4),
     DEFINE_PROP_UINT32("epoch-length", AtfieldOramState, epoch_len, 0),
     DEFINE_PROP_UINT64("seed", AtfieldOramState, seed, 1),
+    DEFINE_PROP_BOOL("auto-enable", AtfieldOramState, auto_enable, true),
 };
 
 static void atfield_oram_class_init(ObjectClass *klass, const void *data)

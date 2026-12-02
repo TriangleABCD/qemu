@@ -33,8 +33,15 @@
 /* 激活区（当前由 -global 设定，TSM 驱动未接，先只读） */
 #define AFO_BLOCK_SIZE  0x100   /* RO（暂）：当前块大小 */
 #define AFO_MODE        0x118   /* RO（暂）：1 静态置换 / 2 epoch 置换 */
-#define AFO_EPOCH_LEN   0x120   /* RO（暂）：epoch 长度（逻辑访问次数，0 = 不轮换） */
-#define AFO_SEED        0x128   /* RO（暂）：置换种子 */
+#define AFO_EPOCH_LEN   0x120   /* RW（CONFIGURED）：epoch 长度（逻辑访问次数，0 = 不轮换） */
+#define AFO_SEED        0x128   /* RW（CONFIGURED）：置换种子（64 位，0x12c 为高 32 位） */
+/* 控制组（见接口文档 §三.3）；非法操作一律停机 */
+#define AFO_ARM         0x200   /* WO：写魔数 → IDLE→CONFIGURED */
+#define AFO_ENABLE      0x208   /* RW：1 = CONFIGURED→ACTIVE（并初始化布局），0 = 回 CONFIGURED */
+#define AFO_QUIESCE     0x210   /* RW（ACTIVE）：请求静默 */
+#define AFO_QUIESCED    0x218   /* RO：已静默 */
+#define AFO_ZERO        0x220   /* RW（CONFIGURED）：激活时是否清零 store */
+#define AFO_RESET       0x228   /* WO：回 IDLE（ACTIVE 下非法） */
 /* 计量（RO，读不影响行为） */
 #define AFO_STAT_ACCESS 0x300   /* 逻辑访问次数 */
 #define AFO_STAT_STORE  0x308   /* 落到后备存储的访问次数 */
@@ -42,5 +49,6 @@
 
 #define AFO_MAGIC_VALUE     0x4f52414d  /* "ORAM" */
 #define AFO_VERSION_VALUE   1
+#define AFO_ARM_MAGIC       0x41524d31  /* "ARM1" */
 
 #endif
