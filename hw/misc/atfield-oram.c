@@ -10,7 +10,10 @@
  *                        +-------- ENABLE=0 --------+
  *
  * IDLE/CONFIGURED 下窗口不服务访问；非法转换或非法参数一律停机（不静默忽略）。
- * 设 ATFIELD_ORAM_TRACE=<file> 可导出每次后备存储访问的轨迹。
+ * 设 ATFIELD_ORAM_TRACE=<file> 可导出每次后备存储访问的轨迹；
+ * 设 ATFIELD_ORAM_VIZ=<file> 可导出每次**逻辑**访问的可视化事件（供
+ * tools/oram-viz 的网页渲染，格式见 docs/oram-visualization-design.md）。
+ * viz 只读设备内部状态，不写 afo_win_trace()、不碰 RNG、不计入 STAT_*。
  *
  * 寄存器语义见 docs/oram-interface-design.md，Path ORAM 的参数见
  * docs/oram-path-oram-design.md。
@@ -38,6 +41,9 @@ enum {
     AFO_ACTIVE = 2,         /* ENABLE=1 之后：窗口开始服务 */
 };
 
+/* stash 上限：与 Path ORAM 的 stash 数组尺寸一致 */
+#define AFO_STASH_MAX 256
+
 struct AtfieldOramState {
     /*< private >*/
     SysBusDevice parent_obj;
@@ -58,6 +64,15 @@ struct AtfieldOramState {
     FILE *trace;                /* ATFIELD_ORAM_TRACE 指定的轨迹文件，可为 NULL */
     uint64_t seq;               /* 轨迹序号 */
     uint32_t cpu_size;          /* 当前逻辑访问的 CPU 访问大小（写轨迹用） */
+    FILE *viz;                  /* ATFIELD_ORAM_VIZ 指定的可视化流，可为 NULL */
+    uint32_t viz_snapshot;      /* 每 n 次逻辑访问写一次全局快照，0 = 不写 */
+    uint32_t viz_nreads;        /* 本次访问读出的槽数 */
+    uint32_t viz_nevict;        /* 本次访问回填的槽数 */
+    uint32_t *viz_read_slot;    /* 本次访问读出的 (slot, blk)，blk = UINT32_MAX 表示空 */
+    uint32_t *viz_read_blk;
+    uint32_t *viz_evict_slot;   /* 本次访问回填的 (slot, blk, leaf) */
+    uint32_t *viz_evict_blk;
+    uint32_t *viz_evict_leaf;
     uint32_t state;             /* AFO_IDLE / AFO_CONFIGURED / AFO_ACTIVE */
     uint32_t quiesce;           /* 已请求静默 */
     uint32_t zero_on_enable;    /* 激活时是否清零 store */
@@ -72,12 +87,15 @@ struct AtfieldOramState {
     uint32_t *stash_blk;        /* stash 每格的块号 */
     uint32_t *stash_leaf;       /* stash 每格的目标叶子 */
     uint32_t stash_n;           /* stash 当前占用 */
+    uint32_t stash_peak;        /* stash 历史峰值（只读观测，供 viz 使用） */
     uint64_t rng;               /* PRNG 状态 */
 };
 
 /* 下面的写处理器用到这些；定义在后面的小节里 */
 static uint64_t afo_epoch_key(uint64_t seed, uint64_t epoch);
 static void afo_path_reset(AtfieldOramState *s);
+static void afo_viz_boot(AtfieldOramState *s);
+static void afo_viz_snapshot(AtfieldOramState *s);
 
 static uint64_t afo_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -148,6 +166,8 @@ static void afo_activate(AtfieldOramState *s)
     if (s->mode == 3) {
         /* Path ORAM 总是重建：叶子 i 放块 i，数据清零 */
         afo_path_reset(s);
+        afo_viz_boot(s);
+        afo_viz_snapshot(s);
         return;
     }
     if (s->zero_on_enable) {
@@ -155,6 +175,7 @@ static void afo_activate(AtfieldOramState *s)
     }
     s->epoch = 0;
     s->perm_key = afo_epoch_key(s->seed, 0);
+    afo_viz_boot(s);
 }
 
 static void afo_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
@@ -311,9 +332,197 @@ static void afo_win_trace(AtfieldOramState *s, uint64_t block, uint64_t slot,
             is_write ? 'w' : 'r', s->cpu_size);
 }
 
-/* ---------------- Path ORAM（mode == 3） ---------------- */
+/* ---------------- 可视化事件流（ATFIELD_ORAM_VIZ） ----------------
+ *
+ * 每次逻辑访问写一行 JSON，字段与 tools/oram-viz 的 schema 一一对应。
+ * 硬约束（见 docs/oram-visualization-design.md 第二节）：
+ *   - 只读 s->meta / s->pos / s->stash_*，**不**走 afo_win_trace()、不增加 nstore；
+ *   - 不消耗 RNG（否则同 seed 不可复现）；
+ *   - 默认关闭，只在 QEMU 进程侧可见，不进客户机地址空间。
+ */
 
-#define AFO_STASH_MAX 256
+static void afo_viz_begin(AtfieldOramState *s)
+{
+    s->viz_nreads = 0;
+    s->viz_nevict = 0;
+}
+
+static void afo_viz_note_read(AtfieldOramState *s, uint32_t slot, uint64_t m)
+{
+    if (!s->viz || s->viz_nreads >= (s->height + 1) * s->z) {
+        return;
+    }
+    s->viz_read_slot[s->viz_nreads] = slot;
+    s->viz_read_blk[s->viz_nreads] =
+        m ? (uint32_t)(m & 0xffffffffu) - 1 : UINT32_MAX;
+    s->viz_nreads++;
+}
+
+static void afo_viz_note_evict(AtfieldOramState *s, uint32_t slot, uint32_t blk,
+                               uint32_t leaf)
+{
+    if (!s->viz || s->viz_nevict >= (s->height + 1) * s->z) {
+        return;
+    }
+    s->viz_evict_slot[s->viz_nevict] = slot;
+    s->viz_evict_blk[s->viz_nevict] = blk;
+    s->viz_evict_leaf[s->viz_nevict] = leaf;
+    s->viz_nevict++;
+}
+
+static void afo_viz_boot(AtfieldOramState *s)
+{
+    if (!s->viz) {
+        return;
+    }
+    fprintf(s->viz,
+            "{\"schema\":1,\"type\":\"boot\",\"mode\":%u,\"nblocks\":%u,"
+            "\"height\":%u,\"z\":%u,\"block_size\":%u,\"win_size\":%llu,"
+            "\"stash_max\":%u,\"seed\":\"0x%" PRIx64 "\",\"epoch_len\":%u,"
+            "\"stash_policy\":\"device\",\"source\":\"qemu\"}\n",
+            s->mode, s->nblocks, s->height, s->z, s->block_size,
+            (unsigned long long)ATFIELD_ORAM_WIN_SIZE, AFO_STASH_MAX, s->seed,
+            s->epoch_len);
+}
+
+static uint32_t afo_viz_state_hash(AtfieldOramState *s)
+{
+    uint64_t ns = (uint64_t)2 * s->nblocks * s->z;
+    uint32_t h = 0x811c9dc5u;
+    uint64_t slot;
+
+    for (slot = 0; slot < ns; slot++) {
+        uint64_t m = s->meta[slot];
+
+        h = (h ^ (uint32_t)m) * 16777619u;
+        h = (h ^ (uint32_t)(m >> 32)) * 16777619u;
+    }
+    return h;
+}
+
+/* 全局快照：每层占用 + 叶子直方图 + state_hash。O(槽数)，只在 snapshot 间隔到点时跑 */
+static void afo_viz_snapshot(AtfieldOramState *s)
+{
+    uint32_t *used;
+    uint32_t *hist;
+    uint32_t buckets;
+    uint32_t shift;
+    uint32_t level;
+    uint32_t i;
+    uint64_t ns;
+
+    if (!s->viz) {
+        return;
+    }
+
+    ns = (uint64_t)2 * s->nblocks * s->z;
+    used = g_new0(uint32_t, s->height + 1);
+    for (uint64_t slot = 0; slot < ns; slot++) {
+        uint32_t idx;
+
+        if (!s->meta[slot]) {
+            continue;
+        }
+        idx = (uint32_t)(slot / s->z) + 1;
+        used[31 - clz32(idx)]++;
+    }
+
+    buckets = (uint32_t)MIN((uint64_t)1024, (uint64_t)s->nblocks);
+    shift = s->height - (31 - clz32(buckets));
+    hist = g_new0(uint32_t, buckets);
+    for (i = 0; i < s->nblocks; i++) {
+        hist[s->pos[i] >> shift]++;
+    }
+
+    fprintf(s->viz, "{\"type\":\"snapshot\",\"acc\":%" PRIu64
+            ",\"level_used\":[", s->nacc);
+    for (level = 0; level <= s->height; level++) {
+        fprintf(s->viz, "%s%u", level ? "," : "", used[level]);
+    }
+    fputs("],\"level_slots\":[", s->viz);
+    for (level = 0; level <= s->height; level++) {
+        fprintf(s->viz, "%s%u", level ? "," : "", (1u << level) * s->z);
+    }
+    fputs("],\"leaf_hist\":[", s->viz);
+    for (i = 0; i < buckets; i++) {
+        fprintf(s->viz, "%s%u", i ? "," : "", hist[i]);
+    }
+    fprintf(s->viz,
+            "],\"stash_n\":%u,\"stash_peak\":%u,\"state_hash\":\"0x%08x\"}\n",
+            s->stash_n, s->stash_peak, afo_viz_state_hash(s));
+
+    g_free(used);
+    g_free(hist);
+}
+
+static void afo_viz_access(AtfieldOramState *s, uint32_t blk, uint32_t leaf,
+                           uint32_t new_leaf, bool is_write)
+{
+    uint32_t idx;
+    uint32_t k;
+    int n;
+
+    if (!s->viz) {
+        return;
+    }
+
+    fprintf(s->viz,
+            "{\"type\":\"access\",\"acc\":%" PRIu64 ",\"epoch\":%" PRIu64
+            ",\"blk\":%u,\"leaf\":%u,\"new_leaf\":%u,\"is_write\":%s,"
+            "\"path\":[",
+            s->nacc, s->epoch, blk, leaf, new_leaf, is_write ? "true" : "false");
+
+    n = 0;
+    for (idx = s->nblocks + leaf; ; idx >>= 1) {
+        fprintf(s->viz, "%s%u", n++ ? "," : "", idx);
+        if (idx == 1) {
+            break;
+        }
+    }
+
+    fputs("],\"reads\":[", s->viz);
+    for (k = 0; k < s->viz_nreads; k++) {
+        fprintf(s->viz, "%s{\"slot\":%u,\"blk\":", k ? "," : "",
+                s->viz_read_slot[k]);
+        if (s->viz_read_blk[k] == UINT32_MAX) {
+            fputs("null", s->viz);
+        } else {
+            fprintf(s->viz, "%u", s->viz_read_blk[k]);
+        }
+        fputc('}', s->viz);
+    }
+
+    fputs("],\"evict\":[", s->viz);
+    for (k = 0; k < s->viz_nevict; k++) {
+        fprintf(s->viz, "%s{\"slot\":%u,\"blk\":%u,\"leaf\":%u}",
+                k ? "," : "", s->viz_evict_slot[k], s->viz_evict_blk[k],
+                s->viz_evict_leaf[k]);
+    }
+
+    fputs("],\"stash\":[", s->viz);
+    for (k = 0; k < s->stash_n; k++) {
+        fprintf(s->viz, "%s{\"blk\":%u,\"leaf\":%u}", k ? "," : "",
+                s->stash_blk[k], s->stash_leaf[k]);
+    }
+
+    fputs("],\"writes\":[", s->viz);
+    n = 0;
+    for (idx = s->nblocks + leaf; ; idx >>= 1) {
+        for (k = 0; k < s->z; k++) {
+            fprintf(s->viz, "%s%u", n++ ? "," : "", (idx - 1) * s->z + k);
+        }
+        if (idx == 1) {
+            break;
+        }
+    }
+
+    fprintf(s->viz,
+            "],\"counters\":{\"access\":%" PRIu64 ",\"store\":%" PRIu64
+            ",\"stash_n\":%u,\"stash_peak\":%u}}\n",
+            s->nacc, s->nstore, s->stash_n, s->stash_peak);
+}
+
+/* ---------------- Path ORAM（mode == 3） ---------------- */
 
 static inline uint64_t afo_rng_next(AtfieldOramState *s)
 {
@@ -352,6 +561,9 @@ static void afo_stash_push(AtfieldOramState *s, uint32_t blk, uint32_t leaf,
     s->stash_blk[s->stash_n] = blk;
     s->stash_leaf[s->stash_n] = leaf;
     s->stash_n++;
+    if (s->stash_n > s->stash_peak) {
+        s->stash_peak = s->stash_n;
+    }
 }
 
 static int afo_stash_find(AtfieldOramState *s, uint32_t blk)
@@ -394,6 +606,7 @@ static void afo_path_read(AtfieldOramState *s, uint32_t leaf, uint32_t blk)
 
             afo_win_trace(s, blk, slot, s->block_size, false);
             s->nstore++;
+            afo_viz_note_read(s, slot, m);
             if (m) {
                 afo_stash_push(s, (uint32_t)(m & 0xffffffffu) - 1,
                                (uint32_t)(m >> 32) - 1,
@@ -432,6 +645,7 @@ static void afo_path_evict(AtfieldOramState *s, uint32_t leaf)
                                 (s->stash_blk[j] + 1);
                 memcpy(base + (uint64_t)slot * s->block_size,
                        s->stash + (size_t)j * s->block_size, s->block_size);
+                afo_viz_note_evict(s, slot, s->stash_blk[j], s->stash_leaf[j]);
                 afo_stash_del(s, j);
                 break;
             }
@@ -450,6 +664,7 @@ static void afo_path_access(AtfieldOramState *s, uint32_t blk, unsigned off,
     uint32_t idx;
     int i;
 
+    afo_viz_begin(s);
     afo_path_read(s, leaf, blk);
 
     i = afo_stash_find(s, blk);
@@ -483,6 +698,11 @@ static void afo_path_access(AtfieldOramState *s, uint32_t blk, unsigned off,
             break;
         }
     }
+
+    afo_viz_access(s, blk, leaf, s->pos[blk], is_write);
+    if (s->viz_snapshot && s->nacc % s->viz_snapshot == 0) {
+        afo_viz_snapshot(s);
+    }
 }
 
 /* 一次性分配 Path ORAM 的元数据（mode 可在运行期切换，所以总是分配） */
@@ -511,6 +731,7 @@ static void afo_path_reset(AtfieldOramState *s)
 
     memset(s->meta, 0, (size_t)2 * s->nblocks * s->z * sizeof(uint64_t));
     s->stash_n = 0;
+    s->stash_peak = 0;
     s->rng = s->seed;
     for (i = 0; i < s->nblocks; i++) {
         uint32_t slot = ((s->nblocks + i) - 1) * s->z;
@@ -602,6 +823,8 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
 {
     AtfieldOramState *s = ATFIELD_ORAM(dev);
     const char *trace_path = getenv("ATFIELD_ORAM_TRACE");
+    const char *viz_path = getenv("ATFIELD_ORAM_VIZ");
+    const char *viz_snap = getenv("ATFIELD_ORAM_VIZ_SNAPSHOT");
     uint64_t store_size;
 
     if (!s->block_size || !is_power_of_2(s->block_size) ||
@@ -631,6 +854,21 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
         setbuf(s->trace, NULL);   /* 不缓冲：挂掉也能拿到已有轨迹 */
     }
 
+    /*
+     * 可视化流：默认关。写 FIFO 或普通文件都行；行缓冲保证网页端能及时看到
+     * （管道默认是块缓冲，几十 KB 才吐一次）。
+     */
+    s->viz_snapshot = viz_snap ? (uint32_t)strtoul(viz_snap, NULL, 0) : 0;
+    if (viz_path) {
+        s->viz = fopen(viz_path, "w");
+        if (!s->viz) {
+            error_setg_errno(errp, errno, "atfield-oram: cannot open %s",
+                             viz_path);
+            return;
+        }
+        setvbuf(s->viz, NULL, _IOLBF, 0);
+    }
+
     memory_region_init_io(&s->cfg, OBJECT(dev), &afo_ops, s,
                           "atfield-oram-cfg", ATFIELD_ORAM_CFG_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->cfg);
@@ -646,6 +884,16 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
 
     if (afo_path_alloc(s, errp) < 0) {
         return;
+    }
+
+    if (s->viz) {
+        size_t cap = (size_t)(s->height + 1) * s->z;
+
+        s->viz_read_slot = g_new0(uint32_t, cap);
+        s->viz_read_blk = g_new0(uint32_t, cap);
+        s->viz_evict_slot = g_new0(uint32_t, cap);
+        s->viz_evict_blk = g_new0(uint32_t, cap);
+        s->viz_evict_leaf = g_new0(uint32_t, cap);
     }
 
     s->state = AFO_IDLE;
