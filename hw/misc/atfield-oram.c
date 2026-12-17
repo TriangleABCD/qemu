@@ -42,7 +42,7 @@ enum {
 };
 
 /* stash 上限：与 Path ORAM 的 stash 数组尺寸一致 */
-#define AFO_STASH_MAX 256
+#define AFO_STASH_MAX 512
 
 struct AtfieldOramState {
     /*< private >*/
@@ -83,6 +83,7 @@ struct AtfieldOramState {
     uint32_t height;            /* 树高 log2(N) */
     uint32_t *pos;              /* position map：块 -> 叶子 */
     uint64_t *meta;             /* 每个存储槽位的元数据：0 = 空，否则 (leaf+1)<<32 | (block+1) */
+    uint64_t *seen;             /* 已初始化进入树/stash 的块位图（用于丢块不变量检测） */
     uint8_t *stash;             /* stash 里的块数据 */
     uint32_t *stash_blk;        /* stash 每格的块号 */
     uint32_t *stash_leaf;       /* stash 每格的目标叶子 */
@@ -400,7 +401,7 @@ static void afo_viz_boot(AtfieldOramState *s)
             "{\"schema\":1,\"type\":\"boot\",\"mode\":%u,\"nblocks\":%u,"
             "\"height\":%u,\"z\":%u,\"block_size\":%u,\"win_size\":%llu,"
             "\"stash_max\":%u,\"seed\":\"0x%" PRIx64 "\",\"epoch_len\":%u,"
-            "\"stash_policy\":\"device\",\"source\":\"qemu\"}\n",
+            "\"stash_policy\":\"correct\",\"source\":\"qemu\"}\n",
             s->mode, s->nblocks, s->height, s->z, s->block_size,
             (unsigned long long)ATFIELD_ORAM_WIN_SIZE, AFO_STASH_MAX, s->seed,
             s->epoch_len);
@@ -611,13 +612,22 @@ static void afo_stash_del(AtfieldOramState *s, uint32_t i)
     }
 }
 
-/* 把整条路径的块搬进 stash，并把路径上的槽位清空 */
+static inline bool afo_seen_get(AtfieldOramState *s, uint32_t blk)
+{
+    return (s->seen[blk >> 6] & (1ULL << (blk & 63))) != 0;
+}
+
+static inline void afo_seen_set(AtfieldOramState *s, uint32_t blk)
+{
+    s->seen[blk >> 6] |= 1ULL << (blk & 63);
+}
+
+/* 把整条路径的块搬进 stash（保留 stash 中既有块），并把路径上的槽位清空 */
 static void afo_path_read(AtfieldOramState *s, uint32_t leaf, uint32_t blk)
 {
     uint8_t *base = memory_region_get_ram_ptr(&s->store);
     uint32_t idx;
 
-    s->stash_n = 0;
     for (idx = s->nblocks + leaf; idx >= 1; idx >>= 1) {
         uint32_t i;
 
@@ -690,11 +700,15 @@ static void afo_path_access(AtfieldOramState *s, uint32_t blk, unsigned off,
 
     i = afo_stash_find(s, blk);
     if (i < 0) {
-        /* 初始化保证所有块都在树上；走到这里说明实现有 bug */
+        if (afo_seen_get(s, blk)) {
+            /* 已经进入树/stash 的块绝不应丢失，违例即 fail-stop */
+            hw_error("atfield-oram: invariant violation, block %u lost", blk);
+        }
+        /* EMPTY 语义懒初始化：尚未被访问过的逻辑块初始为全零 */
         static const uint8_t zeros[4096];
         afo_stash_push(s, blk, leaf, zeros);
+        afo_seen_set(s, blk);
         i = s->stash_n - 1;
-        fprintf(stderr, "atfield-oram: block %u not found in tree\n", blk);
     }
 
     if (is_write) {
@@ -738,28 +752,25 @@ static int afo_path_alloc(AtfieldOramState *s, Error **errp)
     s->height = ctz64(s->nblocks);
     s->pos = g_new0(uint32_t, s->nblocks);
     s->meta = g_new0(uint64_t, (size_t)2 * s->nblocks * s->z);
+    s->seen = g_new0(uint64_t, ((size_t)s->nblocks + 63) / 64);
     s->stash = g_malloc0((size_t)AFO_STASH_MAX * s->block_size);
     s->stash_blk = g_new0(uint32_t, AFO_STASH_MAX);
     s->stash_leaf = g_new0(uint32_t, AFO_STASH_MAX);
     return 0;
 }
 
-/* （重新）建立 Path ORAM 的初始布局：EMPTY 语义，块 i 放在叶子 i，数据全零 */
+/* （重新）建立 Path ORAM 初始布局：EMPTY 语义，树全空、每个块独立均匀随机映射初始叶子 */
 static void afo_path_reset(AtfieldOramState *s)
 {
-    uint8_t *base = memory_region_get_ram_ptr(&s->store);
     uint32_t i;
 
     memset(s->meta, 0, (size_t)2 * s->nblocks * s->z * sizeof(uint64_t));
+    memset(s->seen, 0, ((size_t)s->nblocks + 63) / 64 * sizeof(uint64_t));
     s->stash_n = 0;
     s->stash_peak = 0;
     s->rng = s->seed;
     for (i = 0; i < s->nblocks; i++) {
-        uint32_t slot = ((s->nblocks + i) - 1) * s->z;
-
-        s->pos[i] = i;
-        s->meta[slot] = ((uint64_t)(i + 1) << 32) | (i + 1);
-        memset(base + (uint64_t)slot * s->block_size, 0, s->block_size);
+        s->pos[i] = afo_rand_leaf(s);
     }
 }
 
@@ -848,10 +859,11 @@ static void atfield_oram_realize(DeviceState *dev, Error **errp)
     const char *viz_snap = getenv("ATFIELD_ORAM_VIZ_SNAPSHOT");
     uint64_t store_size;
 
-    if (!s->block_size || !is_power_of_2(s->block_size) ||
+    if (!s->block_size || s->block_size > 4096 ||
+        !is_power_of_2(s->block_size) ||
         ATFIELD_ORAM_WIN_SIZE % s->block_size) {
         error_setg(errp, "atfield-oram: block-size must be a power of two "
-                   "that divides the window size");
+                   "in [1, 4096] that divides the window size");
         return;
     }
     if (s->mode < 1 || s->mode > 3) {
