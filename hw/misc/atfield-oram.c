@@ -314,8 +314,29 @@ static uint64_t afo_epoch_key(uint64_t seed, uint64_t epoch)
 
 static void afo_rotate(AtfieldOramState *s)
 {
+    uint8_t *base = memory_region_get_ram_ptr(&s->store);
+    uint64_t nblocks = ATFIELD_ORAM_WIN_SIZE / s->block_size;
+    uint64_t old_key = s->perm_key;
+    uint64_t new_key;
+    uint8_t *tmp;
+    uint64_t b;
+
     s->epoch++;
-    s->perm_key = afo_epoch_key(s->seed, s->epoch);
+    new_key = afo_epoch_key(s->seed, s->epoch);
+    s->perm_key = new_key;
+
+    /* 按新 epoch 置换把所有块搬迁到对应新槽位，避免轮换后数据丢失或串读 */
+    tmp = g_malloc(ATFIELD_ORAM_WIN_SIZE);
+    for (b = 0; b < nblocks; b++) {
+        uint64_t old_slot = (b * old_key) & (nblocks - 1);
+        uint64_t new_slot = (b * new_key) & (nblocks - 1);
+
+        memcpy(tmp + new_slot * s->block_size,
+               base + old_slot * s->block_size,
+               s->block_size);
+    }
+    memcpy(base, tmp, ATFIELD_ORAM_WIN_SIZE);
+    g_free(tmp);
 }
 
 static void afo_win_trace(AtfieldOramState *s, uint64_t block, uint64_t slot,
@@ -761,7 +782,7 @@ static void afo_win_access(AtfieldOramState *s, hwaddr addr, unsigned size,
         hw_error("atfield-oram: window access while quiesced");
     }
 
-    if (s->mode != 3 && s->epoch_len && s->nacc &&
+    if (s->mode == 2 && s->epoch_len && s->nacc &&
         s->nacc % s->epoch_len == 0) {
         afo_rotate(s);
     }
